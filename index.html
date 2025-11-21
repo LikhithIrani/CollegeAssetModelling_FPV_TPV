@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FPV + GTA TPV Camera + Auto Map Boundaries + Shadows</title>
+
+<style>
+    body { margin: 0; overflow: hidden; background: #000; }
+    #canvas-container { width: 100vw; height: 100vh; }
+
+    #blocker {
+        position: fixed; inset: 0;
+        background: rgba(0,0,0,0.8);
+        display:flex; justify-content:center; align-items:center;
+        z-index:10;
+    }
+    #blocker.hidden { display:none; }
+
+    #start-button {
+        padding:15px 40px; font-size:20px;
+        background:purple; color:white;
+        border-radius:12px; border:none; cursor:pointer;
+    }
+
+    #crosshair {
+        position:fixed; top:50%; left:50%;
+        width:20px; height:20px;
+        transform:translate(-50%,-50%);
+        pointer-events:none; display:none;
+        z-index:5;
+    }
+    #crosshair.visible { display:block; }
+    #crosshair::before, #crosshair::after {
+        content:''; background:white; position:absolute;
+    }
+    #crosshair::before { width:2px; height:20px; left:50%; transform:translateX(-50%); }
+    #crosshair::after { width:20px; height:2px; top:50%; transform:translateY(-50%); }
+
+    #hint {
+        position:fixed; bottom:15px; left:50%;
+        transform:translateX(-50%);
+        background:rgba(0,0,0,0.4);
+        padding:6px 14px;
+        color:white; border-radius:10px; font-size:14px;
+        z-index:3;
+    }
+</style>
+</head>
+
+<body>
+<div id="canvas-container"></div>
+
+<div id="blocker">
+    <button id="start-button">Start (Press V to switch TPV / FPV)</button>
+</div>
+
+<div id="crosshair"></div>
+<div id="hint">WASD = Move • Mouse = Look • V = Switch View</div>
+
+<!-- Import Map -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
+
+/* ---------------- CONFIG ---------------- */
+const CONFIG = {
+    cameraHeight: 1.62,
+    tpvDistance: 5,
+    tpvHeight: 2.5,
+    followLerp: 0.12,
+    moveSpeed: 9,
+    modelPath: "last.glb",
+    modelScale: 1.0,
+};
+
+/* ---------------- GLOBAL BOUNDS (AUTO) ---------------- */
+let mapBounds = null;
+
+/* ---------------- SCENE ---------------- */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+
+/* ---------------- CAMERA ---------------- */
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+
+/* ---------------- RENDERER ---------------- */
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+
+/* ENABLE FULL SHADOWS */
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+document.getElementById("canvas-container").appendChild(renderer.domElement);
+
+/* ---------------- PLAYER ---------------- */
+const player = new THREE.Object3D();
+player.position.set(0,0,5);
+scene.add(player);
+
+/* Third-person avatar */
+const avatar = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.4,1.2,4,6),
+    new THREE.MeshStandardMaterial({ color:0xff8844 })
+);
+avatar.position.set(0,0.9,0);
+avatar.visible = false;
+avatar.castShadow = true;
+avatar.receiveShadow = true;
+player.add(avatar);
+
+/* ---------------- FPV CONTROLS ---------------- */
+const controls = new PointerLockControls(camera, document.body);
+player.add(controls.getObject());
+camera.position.set(0, CONFIG.cameraHeight, 0);
+
+/* ---------------- LIGHTS WITH SHADOWS ---------------- */
+
+/* Soft Ambient */
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.5);
+scene.add(hemi);
+
+/* Main Directional Shadow Light */
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.3);
+dirLight.position.set(20, 40, 20);
+dirLight.castShadow = true;
+
+dirLight.shadow.mapSize.width = 2048;
+dirLight.shadow.mapSize.height = 2048;
+
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 200;
+dirLight.shadow.camera.left = -60;
+dirLight.shadow.camera.right = 60;
+dirLight.shadow.camera.top = 60;
+dirLight.shadow.camera.bottom = -60;
+
+scene.add(dirLight);
+
+/* ---------------- LOAD GLB + AUTO BOUNDS + SHADOWS ---------------- */
+new GLTFLoader().load(CONFIG.modelPath, gltf=>{
+    const model = gltf.scene;
+    model.scale.set(CONFIG.modelScale, CONFIG.modelScale, CONFIG.modelScale);
+
+    /* ENABLE SHADOWS FOR ALL MESHES */
+    model.traverse(obj=>{
+        if(obj.isMesh){
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+        }
+    });
+
+    const box = new THREE.Box3().setFromObject(model);
+    const c = box.getCenter(new THREE.Vector3());
+    model.position.set(-c.x, -box.min.y, -c.z);
+    scene.add(model);
+
+    mapBounds = {
+        min: box.min.clone(),
+        max: box.max.clone()
+    };
+
+    console.log("Map bounds:", mapBounds);
+});
+
+/* ---------------- INPUT ---------------- */
+const keys = { w:false, a:false, s:false, d:false };
+
+document.addEventListener("keydown", e=>{
+    if(e.code==="KeyW") keys.w=true;
+    if(e.code==="KeyS") keys.s=true;
+    if(e.code==="KeyA") keys.a=true;
+    if(e.code==="KeyD") keys.d=true;
+    if(e.code==="KeyV") toggleView();
+});
+document.addEventListener("keyup", e=>{
+    if(e.code==="KeyW") keys.w=false;
+    if(e.code==="KeyS") keys.s=false;
+    if(e.code==="KeyA") keys.a=false;
+    if(e.code==="KeyD") keys.d=false;
+});
+
+/* ---------------- VIEW MODES ---------------- */
+let mode="fpv";
+const crosshair = document.getElementById("crosshair");
+const blocker = document.getElementById("blocker");
+
+function enterFPV(){
+    mode="fpv";
+    avatar.visible=false;
+    scene.remove(camera);
+    player.add(camera);
+    camera.position.set(0,CONFIG.cameraHeight,0);
+    crosshair.classList.add("visible");
+    controls.lock();
+}
+
+function enterTPV(){
+    mode="tpv";
+    avatar.visible=true;
+    player.remove(camera);
+    scene.add(camera);
+    controls.unlock();
+    crosshair.classList.remove("visible");
+}
+
+function toggleView(){
+    if(mode==="fpv") enterTPV();
+    else enterFPV();
+}
+
+document.getElementById("start-button").onclick = ()=> enterFPV();
+
+controls.addEventListener("lock",()=> blocker.classList.add("hidden"));
+controls.addEventListener("unlock",()=> crosshair.classList.remove("visible"));
+
+/* ---------------- TPV Mouse rotation ---------------- */
+document.addEventListener("mousemove", e=>{
+    if(mode==="tpv" && !controls.isLocked){
+        player.rotation.y -= e.movementX * 0.002;
+    }
+});
+
+/* ---------------- MOVEMENT + AUTO BOUNDS ---------------- */
+function updateMovement(delta){
+    const dir = new THREE.Vector3();
+    if(keys.w) dir.z += 1;
+    if(keys.s) dir.z -= 1;
+    if(keys.a) dir.x += 1;
+    if(keys.d) dir.x -= 1;
+
+    if(dir.lengthSq()===0) return;
+    dir.normalize();
+
+    const camDir = new THREE.Vector3();
+    camera.getWorldDirection(camDir);
+    camDir.y=0; camDir.normalize();
+
+    const camRight = new THREE.Vector3();
+    camRight.crossVectors(camDir, new THREE.Vector3(0,1,0)).negate();
+
+    const move = new THREE.Vector3();
+    move.addScaledVector(camDir, dir.z * CONFIG.moveSpeed * delta);
+    move.addScaledVector(camRight, dir.x * CONFIG.moveSpeed * delta);
+
+    player.position.add(move);
+
+    if(mode==="tpv" && (keys.w || keys.s)){
+        player.rotation.y = Math.atan2(camDir.x, camDir.z);
+    }
+
+    player.position.y = 0;
+
+    if(mapBounds){
+        player.position.x = Math.min(mapBounds.max.x, Math.max(mapBounds.min.x, player.position.x));
+        player.position.z = Math.min(mapBounds.max.z, Math.max(mapBounds.min.z, player.position.z));
+    }
+}
+
+/* ---------------- TPV CAMERA FOLLOW ---------------- */
+function updateTPVCamera(){
+    const forward = new THREE.Vector3(0,0,1).applyEuler(player.rotation);
+
+    const idealPos = new THREE.Vector3()
+        .copy(player.position)
+        .addScaledVector(forward, -CONFIG.tpvDistance);
+
+    idealPos.y += CONFIG.tpvHeight;
+
+    camera.position.lerp(idealPos, CONFIG.followLerp);
+    camera.lookAt(
+        player.position.x,
+        player.position.y + 1,
+        player.position.z
+    );
+}
+
+/* ---------------- LOOP ---------------- */
+const clock = new THREE.Clock();
+function animate(){
+    requestAnimationFrame(animate);
+
+    const delta = clock.getDelta();
+    updateMovement(delta);
+    if(mode==="tpv") updateTPVCamera();
+
+    renderer.render(scene,camera);
+}
+animate();
+
+/* ---------------- RESIZE ---------------- */
+window.addEventListener("resize", ()=>{
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
